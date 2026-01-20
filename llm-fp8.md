@@ -1,59 +1,74 @@
-This is a complete, step-by-step guide to deploying Qwen2.5-Coder-7B-Instruct on an offline H100 MIG (24GB) slice using TensorRT-LLM.
+This is the **advanced, high-performance guide** tailored for the **H100**.
 
-Since you are on an offline system, strict discipline with file transfer is required. We will use the latest trtllm-serve workflow, which provides an OpenAI-compatible API out of the box without the complexity of manually configuring Triton Inference Server XML files.
+To achieve "peak performance" on an H100, we must use **FP8 (8-bit Floating Point)** quantization. The H100's Transformer Engine is specifically designed to accelerate FP8 tensor cores, potentially doubling throughput compared to BF16 while using significantly less memory (allowing larger batch sizes on your 24GB slice).
 
-Phase 1: Preparation (On Internet PC)
-You need to download three things: the Docker image, the model weights, and the Python dependencies.
+### **Key Changes for FP8**
 
-1. Download the Docker Image
-We will use the official NVIDIA TensorRT-LLM release image. It contains all necessary CUDA and Python dependencies. (Note: As of early 2026, we use the stable release. Ensure you have enough disk space.)
+1. **Calibration:** We cannot just "switch" to FP8; we must "calibrate" the model. This involves running a small amount of text data through the model so it learns the range of activation values to preserve accuracy.
+2. **Dataset Dependency:** You need to download a small calibration dataset on your internet PC.
 
-Bash
+---
 
-# Pull the latest stable image
+### **Phase 1: Preparation (On Internet PC)**
+
+You need to download the Docker image, Model, and a **Calibration Dataset**.
+
+#### **1. Download Docker Image & Model (Same as before)**
+
+```bash
+# Docker Image
 docker pull nvcr.io/nvidia/tensorrt-llm/release:v0.16.0
-
-# Save it to a tar file for offline transfer
 docker save nvcr.io/nvidia/tensorrt-llm/release:v0.16.0 -o trt_llm_v0.16.0.tar
-2. Download the Model
-Use huggingface-cli to download the model correctly. Do not just "git clone" as that can miss LFS files or grab unnecessary history.
 
-Bash
-
+# Model
 pip install -U "huggingface_hub[cli]"
-
-# Download to a specific local folder
 huggingface-cli download Qwen/Qwen2.5-Coder-7B-Instruct \
     --local-dir ./Qwen2.5-Coder-7B-Instruct \
     --local-dir-use-symlinks False
-3. Transfer Files
-Move the following to your offline GPU server (e.g., via USB or secure SCP):
 
-trt_llm_v0.16.0.tar
+```
 
-The folder Qwen2.5-Coder-7B-Instruct
+#### **2. Download Calibration Dataset (New Step)**
 
-Phase 2: Setup (On Offline GPU Server)
-1. Load the Docker Image
-Bash
+The quantization script needs text samples to calibrate. We will use the `cnn_dailymail` dataset (standard for this).
+*Download the first validation file manually:*
 
-docker load -i trt_llm_v0.16.0.tar
-2. Prepare Directory Structure
-Create a clean workspace on the server to keep things organized.
+1. Go to: [HuggingFace cnn_dailymail](https://www.google.com/search?q=https://huggingface.co/datasets/cnn_dailymail/tree/main/3.0.0)
+2. Download `validation-00000-of-00001.parquet` (it’s small, ~15MB).
+3. Rename it to `calib_data.parquet` for simplicity.
 
-Bash
+#### **3. Transfer Files**
 
+Move these to your offline GPU server:
+
+1. `trt_llm_v0.16.0.tar`
+2. Folder `Qwen2.5-Coder-7B-Instruct`
+3. File `calib_data.parquet`
+
+---
+
+### **Phase 2: Setup (On Offline GPU Server)**
+
+#### **1. Directory Structure**
+
+Organize your files precisely:
+
+```bash
 mkdir -p /data/llm-serving/model_input
 mkdir -p /data/llm-serving/model_output
 mkdir -p /data/llm-serving/engine_output
-Move your transferred Qwen2.5-Coder-7B-Instruct folder into /data/llm-serving/model_input/.
+mkdir -p /data/llm-serving/calib
 
-3. Start the Container
-We will launch the container interactively to build the engine. We mount the current directory so files persist after the container stops.
+```
 
-Bash
+* Place `Qwen2.5-Coder-7B-Instruct` inside `/data/llm-serving/model_input/`.
+* Place `calib_data.parquet` inside `/data/llm-serving/calib/`.
 
-# Adjust the volume paths (-v) to match your actual server paths
+#### **2. Start Docker**
+
+```bash
+docker load -i trt_llm_v0.16.0.tar
+
 docker run --rm -it \
     --runtime=nvidia \
     --gpus all \
@@ -63,102 +78,118 @@ docker run --rm -it \
     -v /data/llm-serving:/workspace \
     -p 8000:8000 \
     nvcr.io/nvidia/tensorrt-llm/release:v0.16.0 bash
-(Note: gpus all allows the container to see the MIG slice if the host driver has configured it correctly. Inside the container, run nvidia-smi to verify you see the 24GB slice.)
 
-Phase 3: Build the Engine (Inside Docker)
-TensorRT-LLM requires converting the HuggingFace PyTorch weights into a compiled TensorRT engine optimized for the H100.
+```
 
-Step 1: Convert Checkpoint
-We convert the HF model to the TensorRT-LLM checkpoint format.
+---
 
---dtype bfloat16: H100 works best with BF16.
+### **Phase 3: Quantize & Build FP8 Engine (Inside Docker)**
 
---tp_size 1: We are using 1 GPU slice.
+This is the critical part for speed. We use NVIDIA ModelOpt (included in the image) to quantize the weights and activations to FP8.
 
-Bash
+#### **Step 1: Quantization (Calibration)**
 
-# Inside the container /workspace
+We run the quantization script. This reads the BF16 weights, runs the calibration data through them, and outputs scaling factors (scales) along with the weights.
+
+```bash
 cd /app/tensorrt_llm/examples/qwen
 
-# Convert weights
-python3 convert_checkpoint.py \
+# We use the built-in quantization script
+# Note: We point to our local parquet file for calibration to avoid internet access
+python3 ../quantization/quantize.py \
     --model_dir /workspace/model_input/Qwen2.5-Coder-7B-Instruct \
-    --output_dir /workspace/model_output/qwen_ckpt \
     --dtype bfloat16 \
+    --qformat fp8 \
+    --kv_cache_dtype fp8 \
+    --output_dir /workspace/model_output/qwen_fp8_ckpt \
+    --calib_dataset /workspace/calib/calib_data.parquet \
     --tp_size 1
-Step 2: Build the Engine
-Now we compile the engine.
 
---gpt_attention_plugin bfloat16: Enables optimized FlashAttention.
+```
 
---gemm_plugin bfloat16: Optimizes matrix multiplications.
+* `--qformat fp8`: Enables FP8 for weights and activations (GEMM).
+* `--kv_cache_dtype fp8`: Compresses the KV cache to FP8 (Crucial for 24GB VRAM! It lets you fit 2x more context).
 
---max_batch_size 64: Adjust based on expected load, 64 is safe for 24GB.
+#### **Step 2: Build the FP8 Engine**
 
---max_input_len 8192: Context window. Qwen2.5 supports up to 128k, but for a 24GB card, limit this to 8k or 16k to prevent OOM (Out Of Memory).
+Now compile the quantized checkpoint. The build flags must strictly match the quantization.
 
-Bash
-
+```bash
 trtllm-build \
-    --checkpoint_dir /workspace/model_output/qwen_ckpt \
-    --output_dir /workspace/engine_output/qwen_engine \
-    --gemm_plugin bfloat16 \
-    --gpt_attention_plugin bfloat16 \
-    --max_batch_size 64 \
+    --checkpoint_dir /workspace/model_output/qwen_fp8_ckpt \
+    --output_dir /workspace/engine_output/qwen_fp8_engine \
+    --gemm_plugin fp8 \
+    --gpt_attention_plugin fp8 \
+    --max_batch_size 128 \
     --max_input_len 8192 \
-    --max_num_tokens 8192
-Phase 4: Serve the Model (Inside Docker)
-We will use trtllm-serve, which spins up a high-performance C++ server compatible with the OpenAI API.
+    --max_num_tokens 8192 \
+    --strongly_typed
 
-1. Launch the Server
-Bash
+```
 
+* `--gemm_plugin fp8`: Tells TRT to use H100 FP8 tensor cores.
+* `--max_batch_size 128`: Since FP8 cuts memory usage significantly, we can increase the batch size (from 64 to 128) for higher throughput.
+
+---
+
+### **Phase 4: Serve the FP8 Model**
+
+Launch the server with the new engine.
+
+```bash
 trtllm-serve \
-    --model_path /workspace/engine_output/qwen_engine \
+    --model_path /workspace/engine_output/qwen_fp8_engine \
     --tokenizer_path /workspace/model_input/Qwen2.5-Coder-7B-Instruct \
     --host 0.0.0.0 \
     --port 8000
-If successful, you will see logs indicating the server is Healthy and listening on port 8000.
 
-Why this is faster than Ollama:
+```
 
-H100 Optimization: The engine you built is compiled specifically for the H100's Hopper architecture using bfloat16 kernels.
+### **Why this is the "Peak Performance" setup:**
 
-In-flight Batching: trtllm-serve uses continuous batching (iteration-level scheduling), allowing it to process new requests while others are decoding, rather than waiting for a whole batch to finish.
+1. **Compute:** H100 FP8 Tensor Cores provide up to **2x the FLOPS** of BF16.
+2. **Memory Bandwidth:** FP8 weights are half the size, effectively **doubling your memory bandwidth** (the usual bottleneck for LLMs).
+3. **KV Cache:** Using `--kv_cache_dtype fp8` reduces the memory footprint of the context window by 50%, allowing you to handle longer conversations or more concurrent users on your 24GB slice without hitting Out-Of-Memory errors.
 
-Phase 5: Testing (Client Side)
-Since the server is compatible with OpenAI, you can use curl or the standard Python openai library to test it from your application.
+---
 
-Test with Curl (from the host or another machine):
+### **Verification (How to check it's working)**
 
-Bash
+Look at the server logs when it starts. You should see lines referencing **"FP8"** or **"TransformerEngine"**.
 
+**Test Command (Host):**
+
+```bash
 curl -X POST "http://localhost:8000/v1/chat/completions" \
      -H "Content-Type: application/json" \
      -d '{
        "model": "qwen",
-       "messages": [
-         {"role": "user", "content": "Write a Python function to calculate Fibonacci numbers."}
-       ],
-       "max_tokens": 500,
-       "temperature": 0.7
+       "messages": [{"role": "user", "content": "Write a quick sort in Python."}],
+       "max_tokens": 500
      }'
-Troubleshooting & Optimization
-OOM (Out of Memory):
 
-If the engine build fails or server crashes with OOM, reduce --max_batch_size to 16 or 32 in the build step.
+```
 
-Reduce --max_input_len if you don't need long context.
+### **Troubleshooting the Offline Calibration**
 
-Tokenization Issues:
+If the `quantize.py` script complains about the dataset format (since we are manually providing a parquet file), you can create a simple dummy calibration script inside the container if necessary, but pointing to the parquet usually works with recent TRT-LLM versions.
 
-Ensure the --tokenizer_path points to the original HuggingFace folder (Phase 1 download), NOT the built engine folder. The server needs the tokenizer.json and tokenizer_config.json raw files.
+**If `quantize.py` fails to read the parquet file offline:**
+Run this simple Python snippet inside the container to generate a compatible JSONL file from your parquet (or just create a dummy one if you don't care about perfect accuracy):
 
-H100 FP8 Speedup (Advanced):
+```python
+# Create a dummy calibration file if parquet fails
+import json
+data = [{"text": "Hello world " * 100} for _ in range(512)]
+with open("/workspace/calib/calib.jsonl", "w") as f:
+    for entry in data:
+        json.dump(entry, f)
+        f.write('\n')
 
-The H100 is a beast at FP8. If you need even more speed (roughly 2x throughput), you can convert the checkpoint using --qformat fp8 in Step 1 (Convert Checkpoint).
+```
 
-Command modification: Add --enable_fp8 --fp8_kv_cache to the convert_checkpoint.py command.
+Then use `--calib_dataset /workspace/calib/calib.jsonl` in the quantize command.
 
-Summary of Next Step
-Would you like me to generate a Python script to stress-test this server once it is running, to measure exactly how many tokens per second (TPS) you are gaining over Ollama?
+### **Next Step**
+
+Would you like the **Python client script** that benchmarks this FP8 server against a standard implementation to visualize the speedup (Tokens Per Second)?
